@@ -57,8 +57,8 @@ type fetchStats struct {
 }
 
 // ccState is the per-country feed-visibility state, persisted across refresh
-// rounds in LIST_DIR/feed-state.json (container-local; a restart resets the
-// empty-round counters, which only delays hiding a stale country).
+// rounds in STATE_DIR/feed-state.json (Altare data folder /data when
+// available, so it survives redeploys; see stateDir in fault.go).
 type ccState struct {
 	EmptyRounds int   `json:"empty_rounds"`
 	LastSuccess int64 `json:"last_success_unix"`
@@ -122,7 +122,7 @@ func updateVisibility(st *ccState, kept, added, existing int, now int64) string 
 
 func loadFeedState() feedState {
 	fs := feedState{}
-	b, err := os.ReadFile(filepath.Join(dir, "feed-state.json"))
+	b, err := os.ReadFile(filepath.Join(stateDir(), "feed-state.json"))
 	if err == nil {
 		_ = json.Unmarshal(b, &fs)
 	}
@@ -134,7 +134,7 @@ func saveFeedState(fs feedState) {
 	if err != nil {
 		return
 	}
-	_ = writeAtomic(filepath.Join(dir, "feed-state.json"), string(b))
+	_ = writeAtomic(filepath.Join(stateDir(), "feed-state.json"), string(b))
 }
 
 // publishFeed rewrites the subscription file with only currently-visible
@@ -609,7 +609,7 @@ func render(c cand, name string) string {
 	// Only server/port/proto/ca/cert/key are ever copied out of a volunteer
 	// config; script-security/up/down/plugin and friends cannot reach Mihomo.
 	var b bytes.Buffer
-	fmt.Fprintf(&b, "  - name: %s\n    type: openvpn\n    server: %s\n    port: %d\n    proto: %s\n    cipher: AES-128-CBC\n    auth: SHA1\n", name, c.Server, c.Port, c.Proto)
+	fmt.Fprintf(&b, "  - name: %s\n    # speed_bps=%d (VPN Gate self-reported; parsed by refresh for ranking)\n    type: openvpn\n    server: %s\n    port: %d\n    proto: %s\n    cipher: AES-128-CBC\n    auth: SHA1\n", name, c.Speed, c.Server, c.Port, c.Proto)
 	for _, t := range []string{"ca", "cert", "key"} {
 		fmt.Fprintf(&b, "    %s: |\n%s", t, indent(block(c.Cfg, t)))
 	}
@@ -650,66 +650,170 @@ func providerState(cc string) []state {
 	return out
 }
 
-// qualityScore ranks a healthy exit; lower is better. delayMs is Mihomo's
-// generate_204 history delay, probeMs is a small-download probe elapsed
-// (0 = not probed), speedBps is VPN Gate's self-reported speed (0 = unknown,
-// only known for fresh candidates). Missing signals get neutral penalties so
-// an unmeasured exit never beats a measured fast one by default.
-func qualityScore(delayMs, probeMs int, speedBps int64) float64 {
+// probeStatus distinguishes the three probe outcomes; a failed probe must
+// never score better than a slow-but-successful one.
+type probeStatus int
+
+const (
+	probeUntested probeStatus = iota // country not probed this round
+	probeFailed                      // probed, error/timeout/short read
+	probeOK                          // probed, full body read and counted
+)
+
+func (s probeStatus) String() string {
+	switch s {
+	case probeOK:
+		return "ok"
+	case probeFailed:
+		return "failed"
+	default:
+		return "untested"
+	}
+}
+
+type probeResult struct {
+	Status  probeStatus
+	Bytes   int64
+	Elapsed time.Duration
+	Err     string // classified, credential-free: select_http_404, download_timeout, ...
+}
+
+func (p probeResult) mbps() float64 {
+	if p.Status != probeOK || p.Elapsed <= 0 {
+		return 0
+	}
+	return float64(p.Bytes) * 8 / p.Elapsed.Seconds() / 1e6
+}
+
+// qualityScore ranks a healthy exit; lower is better.
+//   - delayMs: Mihomo generate_204 history delay (0 = missing).
+//   - probe: real small-download result (see probeExit). OK contributes a
+//     throughput penalty capped at 2000 (0 Mbps -> 2000, >=20 Mbps -> 0);
+//     failed contributes 3000 and untested 2500, both strictly worse than
+//     any successful probe, so failure/missing never gains an advantage.
+//   - speedBps: VPN Gate self-reported speed persisted in the list entry
+//     (0 = unknown, e.g. seed entries predating the comment).
+func qualityScore(delayMs int, probe probeResult, speedBps int64) float64 {
 	score := 0.0
 	if delayMs > 0 {
 		score += float64(delayMs)
 	} else {
-		score += 1500
+		score += 4000
 	}
-	if probeMs > 0 {
-		score += float64(probeMs) * 0.5
-	} else {
-		score += 750
+	switch probe.Status {
+	case probeOK:
+		m := probe.mbps()
+		if m > 20 {
+			m = 20
+		}
+		score += (20 - m) * 100
+	case probeFailed:
+		score += 3000
+	default: // untested
+		score += 2500
 	}
 	if speedBps > 0 {
-		// 100 Mbps reported -> ~0 penalty; 1 Mbps -> ~990 penalty.
 		mbps := float64(speedBps) / 1e6
 		if mbps > 100 {
 			mbps = 100
 		}
-		score += (100 - mbps) * 10
+		score += (100 - mbps) * 5
 	} else {
-		score += 500
+		score += 500 // unknown: no better than a reported 0 Mbps
 	}
 	return score
 }
 
-// probeCountries get a small-download probe each refresh round. Traffic
-// budget: <=4 exits/country x 64KB x 2 countries = <=512KB per 15-min round
-// (~49MB/day worst case if the delay endpoint downloads the whole body),
-// spread across volunteer exits. Other countries rank by delay history only.
+// probeCountries get a real small-download probe each refresh round.
+// NOTE: Mihomo's /proxies/{name}/delay endpoint is NOT usable here, for two
+// verified reasons (v1.19.33): (1) provider nodes are not registered in
+// /proxies, so the endpoint returns 404 "Resource not found" for them
+// (locally reproduced); (2) URLTest issues an HTTP HEAD and closes the body
+// unread (adapter.URLTest), so it measures latency only and never downloads
+// the requested bytes. The old probe_ms=0 was exactly this 404, swallowed.
+//
+// Instead probeExit selects the exit in the dedicated PROBE selector group
+// (core.yaml, use: all providers; user traffic groups are untouched) and
+// downloads a fixed body through the loopback mixed listener bound to PROBE,
+// counting bytes actually read. Traffic budget: <=3 exits/country x 256KB
+// x 2 countries = <=1.5MB per 15-min round worst case, spread across
+// volunteer exits; typical kept=2/country is ~1MB/round.
 var probeCountries = map[string]bool{"JP": true, "KR": true}
 
-const probeURL = "https://speed.cloudflare.com/__down?bytes=65536"
+const (
+	probeBytes    = 262144
+	probeMaxExits = 3
+)
 
-// probeDelay asks Mihomo to fetch probeURL through one named exit and returns
-// the elapsed ms it reports (0 on failure). This is a first-byte/small-body
-// elapsed proxy, not a full throughput measurement.
-func probeDelay(name string) int {
-	cl := &http.Client{Timeout: 12 * time.Second}
-	path := "/proxies/" + url.PathEscape(name) + "/delay?url=" + url.QueryEscape(probeURL) + "&timeout=8000"
-	req, rerr := ctlReq("GET", path)
-	if rerr != nil {
-		return 0
+var (
+	probeProxyAddr = env("PROBE_PROXY", "127.0.0.1:19091")
+	probeURLBase   = env("PROBE_URL", "https://speed.cloudflare.com/__down")
+)
+
+// probeExit measures real throughput through one named exit. All failures are
+// classified in Err for logging; no credentials are ever included.
+func probeExit(name string) probeResult {
+	fail := func(class string) probeResult {
+		return probeResult{Status: probeFailed, Err: class}
 	}
+	// 1. Select the exit in the PROBE group.
+	body := bytes.NewBufferString(`{"name":` + strconv.Quote(name) + `}`)
+	req, rerr := http.NewRequest("PUT", ctl+"/proxies/PROBE", body)
+	if rerr != nil {
+		return fail("select_request_error")
+	}
+	if ctlSecret != "" {
+		req.Header.Set("Authorization", "Bearer "+ctlSecret)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	cl := &http.Client{Timeout: 5 * time.Second}
 	resp, err := cl.Do(req)
 	if err != nil {
-		return 0
+		if os.IsTimeout(err) {
+			return fail("select_timeout")
+		}
+		return fail("select_conn_error")
 	}
-	defer resp.Body.Close()
-	var r struct {
-		Delay int `json:"delay"`
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+	if resp.StatusCode == 404 {
+		return fail("select_http_404_name_not_found")
 	}
-	if json.NewDecoder(resp.Body).Decode(&r) != nil {
-		return 0
+	if resp.StatusCode >= 300 {
+		return fail(fmt.Sprintf("select_http_%d", resp.StatusCode))
 	}
-	return r.Delay
+	// 2. Download the fixed body through the probe listener, counting bytes.
+	proxyURL := &url.URL{Scheme: "http", Host: probeProxyAddr}
+	dl := &http.Client{
+		Timeout:   12 * time.Second,
+		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+	}
+	target := fmt.Sprintf("%s?bytes=%d", probeURLBase, probeBytes)
+	start := time.Now()
+	dresp, err := dl.Get(target)
+	if err != nil {
+		if os.IsTimeout(err) {
+			return fail("download_timeout")
+		}
+		return fail("download_conn_error")
+	}
+	defer dresp.Body.Close()
+	if dresp.StatusCode != 200 {
+		io.Copy(io.Discard, io.LimitReader(dresp.Body, 4096))
+		return fail(fmt.Sprintf("download_http_%d", dresp.StatusCode))
+	}
+	n, err := io.Copy(io.Discard, io.LimitReader(dresp.Body, probeBytes))
+	elapsed := time.Since(start)
+	if err != nil {
+		if os.IsTimeout(err) {
+			return probeResult{Status: probeFailed, Bytes: n, Elapsed: elapsed, Err: "download_read_timeout"}
+		}
+		return probeResult{Status: probeFailed, Bytes: n, Elapsed: elapsed, Err: "download_read_error"}
+	}
+	if n < probeBytes {
+		return probeResult{Status: probeFailed, Bytes: n, Elapsed: elapsed, Err: "download_short_read"}
+	}
+	return probeResult{Status: probeOK, Bytes: n, Elapsed: elapsed}
 }
 
 func readList(path string) (map[string]string, []string) {
@@ -739,6 +843,22 @@ func readList(path string) (map[string]string, []string) {
 	}
 	flush()
 	return m, order
+}
+
+// speedOf extracts the persisted self-reported speed comment written by
+// render(); seed entries without it return 0 (unknown).
+func speedOf(entry string) int64 {
+	for _, l := range strings.Split(entry, "\n") {
+		l = strings.TrimSpace(l)
+		if strings.HasPrefix(l, "# speed_bps=") {
+			v := strings.Fields(strings.TrimPrefix(l, "# speed_bps="))
+			if len(v) > 0 {
+				n, _ := strconv.ParseInt(v[0], 10, 64)
+				return n
+			}
+		}
+	}
+	return 0
 }
 
 func serverOf(entry string) string {
@@ -774,7 +894,12 @@ func reload(cc string) error {
 	return nil
 }
 
+var firstRound = true // cleared after the first completed refresh round
+
 func refreshOnce() {
+	stateMu.Lock()
+	defer func() { firstRound = false }()
+	defer stateMu.Unlock()
 	want := map[string]bool{}
 	for _, cc := range country {
 		want[cc] = true
@@ -793,6 +918,8 @@ func refreshOnce() {
 		return
 	}
 	fs := loadFeedState()
+	faults := loadFaultState()
+	defer saveFaultState(faults)
 	now := time.Now().Unix()
 	log.Printf("sources ready: api_countries=%d mirror_countries=%d", len(apiByCC), len(mirrorByCC))
 
@@ -811,41 +938,138 @@ func refreshOnce() {
 		var entries []string
 		var keptNames []string
 		used := map[string]bool{}
+		probation := map[string]bool{} // name -> owes revalidation
 		for _, n := range order {
+			srv := serverOf(old[n])
+			cooled, prob := faults.status(srv, now)
+			if cooled {
+				// Isolated exit: excluded even if the health check
+				// momentarily passes; also block re-admission below.
+				used[srv] = true
+				log.Printf("%s fault: %s in cooldown, excluded", cc, srv)
+				continue
+			}
+			if prob {
+				probation[n] = true
+			}
 			if alive[n] && len(entries) < maxN {
 				entries = append(entries, old[n])
 				keptNames = append(keptNames, n)
-				used[serverOf(old[n])] = true
+				used[srv] = true
+				if prob && !probeCountries[cc] {
+					// Tunnel health check (generate_204 through the
+					// OpenVPN tunnel) is the revalidation here.
+					faults.recordSuccess(srv, now)
+					delete(probation, n)
+					log.Printf("%s fault: %s probation passed via health check", cc, srv)
+				}
 			}
 		}
 		kept := len(entries)
-		// Quality re-rank: fallback/url-test picks from list order, so keep
-		// the fastest healthy exit first instead of first-seen incumbents.
-		// JP/KR also get a small-download probe (see probeCountries budget).
+		// Quality re-rank: HOME groups are type fallback (core.yaml), which
+		// uses the first alive exit in list order, so this ranking is the
+		// single mechanism deciding the user's exit. JP/KR also get a real
+		// small-download probe (see probeExit budget); probe only the
+		// best-delay probeMaxExits incumbents to bound traffic.
 		orderChanged := false
-		if kept > 1 {
+		if kept > 1 || (kept == 1 && probeCountries[cc]) {
 			type scored struct {
 				name, entry string
 				delay       int
-				probe       int
+				probe       probeResult
+				speed       int64
 				score       float64
 			}
 			var ss []scored
 			for i, n := range keptNames {
-				probe := 0
-				if probeCountries[cc] {
-					probe = probeDelay(n)
+				ss = append(ss, scored{name: n, entry: entries[i], delay: delayOf[n], speed: speedOf(entries[i])})
+			}
+			if probeCountries[cc] {
+				byDelay := make([]int, len(ss))
+				for i := range ss {
+					byDelay[i] = i
 				}
-				ss = append(ss, scored{n, entries[i], delayOf[n], probe, qualityScore(delayOf[n], probe, 0)})
+				sort.SliceStable(byDelay, func(a, b int) bool {
+					// Probation exits are probed first: they owe a
+					// real-download revalidation before clearing.
+					pa, pb := probation[ss[byDelay[a]].name], probation[ss[byDelay[b]].name]
+					if pa != pb {
+						return pa
+					}
+					da, db := ss[byDelay[a]].delay, ss[byDelay[b]].delay
+					if da == 0 {
+						da = 1 << 30
+					}
+					if db == 0 {
+						db = 1 << 30
+					}
+					return da < db
+				})
+				for rank, idx := range byDelay {
+					if rank >= probeMaxExits {
+						break
+					}
+					ss[idx].probe = probeExit(ss[idx].name)
+					// Feed the fault state machine: a failed real
+					// download (incl. fake-alive short reads) is a
+					// timeout-class strike; probation failure
+					// re-isolates immediately. Demotion via score
+					// applies this round, exclusion from next round
+					// (the log watcher removes live failures at once).
+					srv := serverOf(ss[idx].entry)
+					switch ss[idx].probe.Status {
+					case probeOK:
+						faults.recordSuccess(srv, now)
+					case probeFailed:
+						if firstRound {
+							// First round after (re)start: cooldown state
+							// may have been lost with the old container,
+							// so incumbents are on probation -- one failed
+							// real download isolates immediately instead
+							// of waiting for 3 strikes.
+							faults.isolate(srv, "startup_probation_probe_"+ss[idx].probe.Err, now)
+							log.Printf("%s fault: %s isolated on startup-probation probe failure %s, cooldown %ds", cc, srv, ss[idx].probe.Err, cooldownSecs)
+						} else if faults.recordTimeout(srv, "probe_"+ss[idx].probe.Err, now) {
+							log.Printf("%s fault: %s isolated after probe failure %s, cooldown %ds", cc, srv, ss[idx].probe.Err, cooldownSecs)
+						}
+					}
+				}
+			}
+			for i := range ss {
+				ss[i].score = qualityScore(ss[i].delay, ss[i].probe, ss[i].speed)
 			}
 			sort.SliceStable(ss, func(i, j int) bool { return ss[i].score < ss[j].score })
+			// Stickiness: keep the incumbent first exit (previous list
+			// order) when it is verified good and only marginally
+			// outscored, so the exit IP does not churn every round.
+			if len(order) > 0 && ss[0].name != order[0] {
+				for i := range ss {
+					if ss[i].name != order[0] {
+						continue
+					}
+					good := false
+					if probeCountries[cc] {
+						good = ss[i].probe.Status == probeOK && ss[i].probe.mbps() >= stickyMinMbps
+					} else {
+						good = ss[i].delay > 0 && ss[i].delay <= stickyMaxDelayMs
+					}
+					if stickyFirst(ss[i].score, ss[0].score, good) {
+						inc := ss[i]
+						copy(ss[1:i+1], ss[0:i])
+						ss[0] = inc
+						log.Printf("%s sticky: keeping incumbent %s score=%.0f over challenger score=%.0f", cc, inc.name, inc.score, ss[1].score)
+					}
+					break
+				}
+			}
 			for i, s := range ss {
 				if keptNames[i] != s.name {
 					orderChanged = true
 				}
 				keptNames[i] = s.name
 				entries[i] = s.entry
-				log.Printf("%s quality rank=%d name=%s delay_ms=%d probe_ms=%d score=%.0f", cc, i+1, s.name, s.delay, s.probe, s.score)
+				log.Printf("%s quality rank=%d name=%s delay_ms=%d probe=%s probe_bytes=%d probe_ms=%d probe_mbps=%.2f probe_err=%s speed_bps=%d score=%.0f",
+					cc, i+1, s.name, s.delay, s.probe.Status, s.probe.Bytes, s.probe.Elapsed.Milliseconds(), s.probe.mbps(), s.probe.Err, s.speed, s.score)
 			}
 		}
 		cst := fs.get(cc)
@@ -946,6 +1170,9 @@ func refreshOnce() {
 				if used[c.Server] {
 					continue
 				}
+				if cooled, _ := faults.status(c.Server, now); cooled {
+					continue // isolated: not re-admitted during cooldown
+				}
 				entries = append(entries, render(c, fmt.Sprintf("%s-N%d-%s", cc, added+1, c.Server)))
 				used[c.Server] = true
 				added++
@@ -992,6 +1219,9 @@ func refreshOnce() {
 					break
 				}
 				if used[m.Server] {
+					continue
+				}
+				if cooled, _ := faults.status(m.Server, now); cooled {
 					continue
 				}
 				c, ok := fetchMirrorConfig(m)
@@ -1069,6 +1299,7 @@ func main() {
 		}
 		time.Sleep(time.Second)
 	}
+	go watchLogs() // dial-fault sensing for immediate isolation
 	time.Sleep(time.Duration(envInt("FIRST_REFRESH_DELAY", 300)) * time.Second)
 	for {
 		refreshOnce()
