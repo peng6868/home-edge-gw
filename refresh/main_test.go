@@ -81,3 +81,18 @@ func TestFeedStateRoundTrip(t *testing.T) {
 		t.Fatalf("roundtrip lost state: %+v", got.get("UA"))
 	}
 }
+
+func TestQualityScoreOrdering(t *testing.T) {
+	fast := qualityScore(200, 400, 50_000_000)
+	slow := qualityScore(900, 3000, 2_000_000)
+	unmeasured := qualityScore(0, 0, 0)
+	if !(fast < slow) {
+		t.Fatalf("fast %v should beat slow %v", fast, slow)
+	}
+	if !(fast < unmeasured) {
+		t.Fatalf("measured fast %v should beat unmeasured %v", fast, unmeasured)
+	}
+	if qualityScore(200, 0, 0) >= qualityScore(900, 0, 0) {
+		t.Fatal("lower delay should score better")
+	}
+}

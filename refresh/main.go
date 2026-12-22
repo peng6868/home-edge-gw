@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -649,6 +650,68 @@ func providerState(cc string) []state {
 	return out
 }
 
+// qualityScore ranks a healthy exit; lower is better. delayMs is Mihomo's
+// generate_204 history delay, probeMs is a small-download probe elapsed
+// (0 = not probed), speedBps is VPN Gate's self-reported speed (0 = unknown,
+// only known for fresh candidates). Missing signals get neutral penalties so
+// an unmeasured exit never beats a measured fast one by default.
+func qualityScore(delayMs, probeMs int, speedBps int64) float64 {
+	score := 0.0
+	if delayMs > 0 {
+		score += float64(delayMs)
+	} else {
+		score += 1500
+	}
+	if probeMs > 0 {
+		score += float64(probeMs) * 0.5
+	} else {
+		score += 750
+	}
+	if speedBps > 0 {
+		// 100 Mbps reported -> ~0 penalty; 1 Mbps -> ~990 penalty.
+		mbps := float64(speedBps) / 1e6
+		if mbps > 100 {
+			mbps = 100
+		}
+		score += (100 - mbps) * 10
+	} else {
+		score += 500
+	}
+	return score
+}
+
+// probeCountries get a small-download probe each refresh round. Traffic
+// budget: <=4 exits/country x 64KB x 2 countries = <=512KB per 15-min round
+// (~49MB/day worst case if the delay endpoint downloads the whole body),
+// spread across volunteer exits. Other countries rank by delay history only.
+var probeCountries = map[string]bool{"JP": true, "KR": true}
+
+const probeURL = "https://speed.cloudflare.com/__down?bytes=65536"
+
+// probeDelay asks Mihomo to fetch probeURL through one named exit and returns
+// the elapsed ms it reports (0 on failure). This is a first-byte/small-body
+// elapsed proxy, not a full throughput measurement.
+func probeDelay(name string) int {
+	cl := &http.Client{Timeout: 12 * time.Second}
+	path := "/proxies/" + url.PathEscape(name) + "/delay?url=" + url.QueryEscape(probeURL) + "&timeout=8000"
+	req, rerr := ctlReq("GET", path)
+	if rerr != nil {
+		return 0
+	}
+	resp, err := cl.Do(req)
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+	var r struct {
+		Delay int `json:"delay"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&r) != nil {
+		return 0
+	}
+	return r.Delay
+}
+
 func readList(path string) (map[string]string, []string) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -738,20 +801,53 @@ func refreshOnce() {
 		old, order := readList(path)
 		st := providerState(cc)
 		alive := map[string]bool{}
+		delayOf := map[string]int{}
 		for _, s := range st {
+			delayOf[s.Name] = s.Delay
 			if s.Alive {
 				alive[s.Name] = true
 			}
 		}
 		var entries []string
+		var keptNames []string
 		used := map[string]bool{}
 		for _, n := range order {
 			if alive[n] && len(entries) < maxN {
 				entries = append(entries, old[n])
+				keptNames = append(keptNames, n)
 				used[serverOf(old[n])] = true
 			}
 		}
 		kept := len(entries)
+		// Quality re-rank: fallback/url-test picks from list order, so keep
+		// the fastest healthy exit first instead of first-seen incumbents.
+		// JP/KR also get a small-download probe (see probeCountries budget).
+		orderChanged := false
+		if kept > 1 {
+			type scored struct {
+				name, entry string
+				delay       int
+				probe       int
+				score       float64
+			}
+			var ss []scored
+			for i, n := range keptNames {
+				probe := 0
+				if probeCountries[cc] {
+					probe = probeDelay(n)
+				}
+				ss = append(ss, scored{n, entries[i], delayOf[n], probe, qualityScore(delayOf[n], probe, 0)})
+			}
+			sort.SliceStable(ss, func(i, j int) bool { return ss[i].score < ss[j].score })
+			for i, s := range ss {
+				if keptNames[i] != s.name {
+					orderChanged = true
+				}
+				keptNames[i] = s.name
+				entries[i] = s.entry
+				log.Printf("%s quality rank=%d name=%s delay_ms=%d probe_ms=%d score=%.0f", cc, i+1, s.name, s.delay, s.probe, s.score)
+			}
+		}
 		cst := fs.get(cc)
 		healthUnknown := st == nil && len(order) > 0
 		candN := len(apiByCC[cc]) + len(mirrorByCC[cc])
@@ -781,10 +877,38 @@ func refreshOnce() {
 			}
 			return updateVisibility(cst, kept, added, len(order), now)
 		}
-		if kept >= maxN {
+		if kept >= maxN && !orderChanged {
 			reason := applyVis(0)
 			log.Printf("%s: skip reason=full_healthy candidates=%d kept_healthy=%d existing=%d last_success=%s visible=%v vis=%s %s",
 				cc, candN, kept, len(order), cst.lastSuccessStr(), cst.Visible, reason, classStr())
+			continue
+		}
+		if kept >= maxN && orderChanged {
+			// Full but re-ranked: rewrite list order only, add nobody.
+			for i := range entries {
+				if !strings.HasSuffix(entries[i], "\n") {
+					entries[i] += "\n"
+				}
+			}
+			content := "proxies:\n" + strings.Join(entries, "")
+			prev, prevErr := os.ReadFile(path)
+			if err := writeAtomic(path, content); err != nil {
+				applyVis(0)
+				log.Printf("%s: rerank write failed: %v", cc, err)
+				continue
+			}
+			if err := reload(cc); err != nil {
+				applyVis(0)
+				log.Printf("%s: rerank reload failed, restoring previous list: %v", cc, err)
+				if prevErr == nil {
+					_ = writeAtomic(path, string(prev))
+					_ = reload(cc)
+				}
+				continue
+			}
+			reason := applyVis(0)
+			log.Printf("%s: reranked kept_healthy=%d candidates=%d last_success=%s visible=%v vis=%s %s",
+				cc, kept, candN, cst.lastSuccessStr(), cst.Visible, reason, classStr())
 			continue
 		}
 
@@ -886,7 +1010,7 @@ func refreshOnce() {
 				cc, len(order), candN, cst.EmptyRounds, cst.lastSuccessStr(), cst.Visible, reason, classStr())
 			continue
 		}
-		if kept == len(order) && added == 0 {
+		if kept == len(order) && added == 0 && !orderChanged {
 			reason := applyVis(0)
 			log.Printf("%s: skip reason=all_healthy_no_change candidates=%d kept_healthy=%d existing=%d last_success=%s visible=%v vis=%s %s",
 				cc, candN, kept, len(order), cst.lastSuccessStr(), cst.Visible, reason, classStr())
