@@ -45,6 +45,143 @@ type state struct {
 	Delay        int
 }
 
+// fetchStats counts, per country, why official-source rows did not become
+// candidates. EndpointMismatch = index IP column disagrees with the config
+// remote (country/endpoint mismatch proxy); Rejected = undecodable config,
+// non-TCP, private/reserved endpoint, disallowed port or invalid PEM.
+type fetchStats struct {
+	Rows             int
+	EndpointMismatch int
+	Rejected         int
+}
+
+// ccState is the per-country feed-visibility state, persisted across refresh
+// rounds in LIST_DIR/feed-state.json (container-local; a restart resets the
+// empty-round counters, which only delays hiding a stale country).
+type ccState struct {
+	EmptyRounds int   `json:"empty_rounds"`
+	LastSuccess int64 `json:"last_success_unix"`
+	Visible     bool  `json:"visible"`
+	Seen        bool  `json:"seen"`
+}
+
+type feedState map[string]*ccState
+
+func (fs feedState) get(cc string) *ccState {
+	st, ok := fs[cc]
+	if !ok {
+		st = &ccState{Visible: true}
+		fs[cc] = st
+	}
+	return st
+}
+
+func (st *ccState) lastSuccessStr() string {
+	if st.LastSuccess == 0 {
+		return "never"
+	}
+	return time.Unix(st.LastSuccess, 0).UTC().Format(time.RFC3339)
+}
+
+// updateVisibility applies the feed rule for one refresh round:
+//   - kept>0: an existing exit passed Mihomo's tunnel health check
+//     (generate_204 through the OpenVPN tunnel) -> visible, success recorded.
+//   - added>0 only: new TCP-reachable candidates not yet tunnel-verified ->
+//     stay visible provisionally, no success recorded yet.
+//   - no usable exit and the existing list is explicitly empty -> hide now.
+//   - no usable exit but stale entries remain -> hide after 2 such rounds.
+//
+// Returns the visibility reason for logging.
+func updateVisibility(st *ccState, kept, added, existing int, now int64) string {
+	st.Seen = true
+	switch {
+	case kept > 0:
+		st.EmptyRounds = 0
+		st.LastSuccess = now
+		st.Visible = true
+		return "healthy"
+	case added > 0:
+		st.EmptyRounds = 0
+		st.Visible = true
+		return "provisional_new_candidates"
+	case existing == 0:
+		st.EmptyRounds++
+		st.Visible = false
+		return "explicit_empty"
+	default:
+		st.EmptyRounds++
+		if st.EmptyRounds >= 2 {
+			st.Visible = false
+			return "two_empty_rounds"
+		}
+		st.Visible = true
+		return "first_empty_round_grace"
+	}
+}
+
+func loadFeedState() feedState {
+	fs := feedState{}
+	b, err := os.ReadFile(filepath.Join(dir, "feed-state.json"))
+	if err == nil {
+		_ = json.Unmarshal(b, &fs)
+	}
+	return fs
+}
+
+func saveFeedState(fs feedState) {
+	b, err := json.Marshal(fs)
+	if err != nil {
+		return
+	}
+	_ = writeAtomic(filepath.Join(dir, "feed-state.json"), string(b))
+}
+
+// publishFeed rewrites the subscription file with only currently-visible
+// countries, atomically. It never publishes an empty feed: if every country
+// would be hidden (e.g. a whole-round source anomaly), the previous feed is
+// kept untouched.
+func publishFeed(fs feedState) {
+	if domain == "" || uuid == "" {
+		log.Printf("feed: DOMAIN/UUID unset, keeping static feed")
+		return
+	}
+	var visible, hidden []string
+	for _, cc := range country {
+		if fs.get(cc).Visible {
+			visible = append(visible, cc)
+		} else {
+			hidden = append(hidden, cc)
+		}
+	}
+	if len(visible) == 0 {
+		log.Printf("feed: all countries would be hidden; keeping previous feed")
+		return
+	}
+	var links []string
+	for _, cc := range visible {
+		lc := strings.ToLower(cc)
+		links = append(links, fmt.Sprintf(
+			"vless://%s@%s:443?encryption=none&security=tls&sni=%s&fp=chrome&type=ws&host=%s&path=%%2Fch%%2F%s#%s-Home",
+			uuid, domain, domain, domain, lc, cc))
+	}
+	for _, l := range links {
+		if !strings.HasPrefix(l, "vless://") || !strings.Contains(l, "@"+domain+":443") {
+			log.Printf("feed: generated link failed sanity check; keeping previous feed")
+			return
+		}
+	}
+	content := base64.StdEncoding.EncodeToString([]byte(strings.Join(links, "\n") + "\n"))
+	if err := os.MkdirAll(feedDir, 0755); err != nil {
+		log.Printf("feed: mkdir failed: %v", err)
+		return
+	}
+	if err := writeAtomic(filepath.Join(feedDir, "list.txt"), content); err != nil {
+		log.Printf("feed: write failed, previous feed kept: %v", err)
+		return
+	}
+	log.Printf("feed: published visible=%s hidden=%s", strings.Join(visible, ","), strings.Join(hidden, ","))
+}
+
 var (
 	src         = env("FEED_SOURCE", "https://www.vpngate.net/api/iphone/")
 	mirrorIndex = env("MIRROR_INDEX", "") // third-party mirror is opt-in only; set MIRROR_INDEX+MIRROR_BASE to enable
@@ -53,11 +190,13 @@ var (
 	seedDir     = env("SEED_DIR", "/etc/app/seeds")
 	ctl         = env("CORE_API", "http://127.0.0.1:19090")
 	ctlSecret   = env("CORE_SECRET", "") // must match secret: in core.yaml; set at deploy time
+	feedDir     = env("FEED_DIR", "/etc/app/feed")
+	domain      = env("DOMAIN", "")
+	uuid        = env("UUID", "")
 	interval    = envInt("REFRESH_SECONDS", 2700)
 	maxN        = envInt("MAX_PER_COUNTRY", 3)
 	country     []string
 )
-
 
 // --- security helpers (patched) ---
 
@@ -215,21 +354,21 @@ func parseOvpnMeta(cfg string) (server string, port int, proto string) {
 	return
 }
 
-func fetchAPI(want map[string]bool) (map[string][]cand, error) {
+func fetchAPI(want map[string]bool) (map[string][]cand, map[string]*fetchStats, error) {
 	cl := &http.Client{Timeout: 60 * time.Second}
 	req, _ := http.NewRequest("GET", src, nil)
 	req.Header.Set("User-Agent", "Mozilla/5.0")
 	resp, err := cl.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("status %d", resp.StatusCode)
+		return nil, nil, fmt.Errorf("status %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 20<<20))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	s := string(body)
 	if i := strings.Index(s, "\n"); i >= 0 && strings.HasPrefix(s, "*") {
@@ -240,9 +379,10 @@ func fetchAPI(want map[string]bool) (map[string][]cand, error) {
 	rd.LazyQuotes = true
 	rows, err := rd.ReadAll()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	out := map[string][]cand{}
+	stats := map[string]*fetchStats{}
 	for _, r := range rows {
 		if len(r) < 15 || strings.HasPrefix(r[0], "#") || strings.HasPrefix(r[0], "*") {
 			continue
@@ -251,27 +391,37 @@ func fetchAPI(want map[string]bool) (map[string][]cand, error) {
 		if !want[cc] {
 			continue
 		}
+		st := stats[cc]
+		if st == nil {
+			st = &fetchStats{}
+			stats[cc] = st
+		}
+		st.Rows++
 		raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(r[14]))
 		if err != nil {
+			st.Rejected++
 			continue
 		}
 		cfg := string(raw)
 		srv, port, proto := parseOvpnMeta(cfg)
 		if !validEndpoint(srv, port) || proto != "tcp" {
+			st.Rejected++
 			continue
 		}
 		// The index IP column must agree with the config's remote, so a
 		// tampered row cannot point the exit somewhere else silently.
 		if ipCol := strings.TrimSpace(r[1]); ipCol != "" && ipCol != srv {
+			st.EndpointMismatch++
 			continue
 		}
 		if !validCfg(cfg) {
+			st.Rejected++
 			continue
 		}
 		spd, _ := strconv.ParseInt(strings.TrimSpace(r[4]), 10, 64)
 		out[cc] = append(out[cc], cand{CC: cc, Server: srv, Port: port, Proto: proto, Speed: spd, Cfg: cfg})
 	}
-	return out, nil
+	return out, stats, nil
 }
 
 // Stream-decode pool/servers.json so only target countries' TCP metadata stays in RAM.
@@ -566,7 +716,7 @@ func refreshOnce() {
 	for _, cc := range country {
 		want[cc] = true
 	}
-	apiByCC, err1 := fetchAPI(want)
+	apiByCC, apiStats, err1 := fetchAPI(want)
 	if err1 != nil {
 		log.Printf("primary source warn: %v", err1)
 	}
@@ -575,9 +725,12 @@ func refreshOnce() {
 		log.Printf("mirror source warn: %v", err2)
 	}
 	if len(apiByCC) == 0 && len(mirrorByCC) == 0 {
-		log.Printf("refresh skipped: all sources failed or empty")
+		// Whole-round source anomaly: keep lists and previous feed as-is.
+		log.Printf("refresh skipped: all sources failed or empty; feed unchanged")
 		return
 	}
+	fs := loadFeedState()
+	now := time.Now().Unix()
 	log.Printf("sources ready: api_countries=%d mirror_countries=%d", len(apiByCC), len(mirrorByCC))
 
 	for _, cc := range country {
@@ -599,7 +752,39 @@ func refreshOnce() {
 			}
 		}
 		kept := len(entries)
+		cst := fs.get(cc)
+		healthUnknown := st == nil && len(order) > 0
+		candN := len(apiByCC[cc]) + len(mirrorByCC[cc])
+		connectFail := 0
+		classStr := func() string {
+			noCand := 0
+			if candN == 0 {
+				noCand = 1
+			}
+			// tunnel_or_auth_fail: existing exits failing Mihomo's tunnel
+			// health check. Mihomo's alive flag cannot distinguish auth
+			// failure from tunnel/HTTPS failure, so they are merged here.
+			tunnelFail := len(order) - kept
+			if tunnelFail < 0 {
+				tunnelFail = 0
+			}
+			mismatch, rejected := 0, 0
+			if fst := apiStats[cc]; fst != nil {
+				mismatch, rejected = fst.EndpointMismatch, fst.Rejected
+			}
+			return fmt.Sprintf("class{no_candidate=%d connect_fail=%d tunnel_or_auth_fail=%d endpoint_mismatch=%d rejected=%d}",
+				noCand, connectFail, tunnelFail, mismatch, rejected)
+		}
+		applyVis := func(added int) string {
+			if healthUnknown {
+				return "health_unknown_kept_previous"
+			}
+			return updateVisibility(cst, kept, added, len(order), now)
+		}
 		if kept >= maxN {
+			reason := applyVis(0)
+			log.Printf("%s: skip reason=full_healthy candidates=%d kept_healthy=%d existing=%d last_success=%s visible=%v vis=%s %s",
+				cc, candN, kept, len(order), cst.lastSuccessStr(), cst.Visible, reason, classStr())
 			continue
 		}
 
@@ -619,11 +804,13 @@ func refreshOnce() {
 					defer wg.Done()
 					ok := tcpReachable(c.Server, c.Port)
 					<-sem
+					mu.Lock()
 					if ok {
-						mu.Lock()
 						okList = append(okList, c)
-						mu.Unlock()
+					} else {
+						connectFail++
 					}
+					mu.Unlock()
 				}(c)
 			}
 			wg.Wait()
@@ -660,11 +847,13 @@ func refreshOnce() {
 					defer wg.Done()
 					ok := tcpReachable(m.Server, m.Port)
 					<-sem
+					mu.Lock()
 					if ok {
-						mu.Lock()
 						mReach = append(mReach, m)
-						mu.Unlock()
+					} else {
+						connectFail++
 					}
+					mu.Unlock()
 				}(m)
 			}
 			wg.Wait()
@@ -692,10 +881,15 @@ func refreshOnce() {
 		}
 
 		if len(entries) == 0 {
-			log.Printf("%s: no healthy or reachable entries; keeping existing list (%d)", cc, len(order))
+			reason := applyVis(0)
+			log.Printf("%s: no healthy or reachable entries; keeping existing list (%d) candidates=%d empty_rounds=%d last_success=%s visible=%v vis=%s %s",
+				cc, len(order), candN, cst.EmptyRounds, cst.lastSuccessStr(), cst.Visible, reason, classStr())
 			continue
 		}
 		if kept == len(order) && added == 0 {
+			reason := applyVis(0)
+			log.Printf("%s: skip reason=all_healthy_no_change candidates=%d kept_healthy=%d existing=%d last_success=%s visible=%v vis=%s %s",
+				cc, candN, kept, len(order), cst.lastSuccessStr(), cst.Visible, reason, classStr())
 			continue
 		}
 		for i := range entries {
@@ -706,10 +900,12 @@ func refreshOnce() {
 		content := "proxies:\n" + strings.Join(entries, "")
 		prev, prevErr := os.ReadFile(path)
 		if err := writeAtomic(path, content); err != nil {
+			applyVis(0)
 			log.Printf("%s: write failed: %v", cc, err)
 			continue
 		}
 		if err := reload(cc); err != nil {
+			applyVis(0)
 			log.Printf("%s: reload failed, restoring previous list: %v", cc, err)
 			if prevErr == nil {
 				_ = writeAtomic(path, string(prev))
@@ -717,8 +913,12 @@ func refreshOnce() {
 			}
 			continue
 		}
-		log.Printf("%s: kept_healthy=%d added=%d total=%d", cc, kept, added, len(entries))
+		reason := applyVis(added)
+		log.Printf("%s: kept_healthy=%d added=%d total=%d candidates=%d last_success=%s visible=%v vis=%s %s",
+			cc, kept, added, len(entries), candN, cst.lastSuccessStr(), cst.Visible, reason, classStr())
 	}
+	saveFeedState(fs)
+	publishFeed(fs)
 }
 
 func main() {
