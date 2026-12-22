@@ -14,6 +14,13 @@ dns:
     - https://1.1.1.1/dns-query
     - https://8.8.8.8/dns-query
 listeners:
+  # Loopback-only probe inlet bound to the PROBE selector; refresh uses it
+  # for real small-download throughput probes of a named exit. Never exposed.
+  - name: probe-in
+    type: mixed
+    port: 19091
+    listen: 127.0.0.1
+    proxy: PROBE
   - name: in-jp
     type: vless
     port: 18100
@@ -264,109 +271,131 @@ proxy-providers:
       lazy: false
 proxy-groups:
   - name: HOME-JP
-    type: url-test
+    type: fallback
     use:
       - jp
     url: "https://www.gstatic.com/generate_204"
     interval: 60
-    tolerance: 50
     lazy: false
+    empty-fallback: REJECT
   - name: HOME-KR
-    type: url-test
+    type: fallback
     use:
       - kr
     url: "https://www.gstatic.com/generate_204"
     interval: 60
-    tolerance: 50
     lazy: false
+    empty-fallback: REJECT
   - name: HOME-US
-    type: url-test
+    type: fallback
     use:
       - us
     url: "https://www.gstatic.com/generate_204"
     interval: 60
-    tolerance: 50
     lazy: false
+    empty-fallback: REJECT
   - name: HOME-CA
-    type: url-test
+    type: fallback
     use:
       - ca
     url: "https://www.gstatic.com/generate_204"
     interval: 60
-    tolerance: 50
     lazy: false
+    empty-fallback: REJECT
   - name: HOME-VN
-    type: url-test
+    type: fallback
     use:
       - vn
     url: "https://www.gstatic.com/generate_204"
     interval: 60
-    tolerance: 50
     lazy: false
+    empty-fallback: REJECT
   - name: HOME-TH
-    type: url-test
+    type: fallback
     use:
       - th
     url: "https://www.gstatic.com/generate_204"
     interval: 60
-    tolerance: 50
     lazy: false
+    empty-fallback: REJECT
   - name: HOME-MX
-    type: url-test
+    type: fallback
     use:
       - mx
     url: "https://www.gstatic.com/generate_204"
     interval: 60
-    tolerance: 50
     lazy: false
+    empty-fallback: REJECT
   - name: HOME-AR
-    type: url-test
+    type: fallback
     use:
       - ar
     url: "https://www.gstatic.com/generate_204"
     interval: 60
-    tolerance: 50
     lazy: false
+    empty-fallback: REJECT
   - name: HOME-AE
-    type: url-test
+    type: fallback
     use:
       - ae
     url: "https://www.gstatic.com/generate_204"
     interval: 60
-    tolerance: 50
     lazy: false
+    empty-fallback: REJECT
   - name: HOME-EC
-    type: url-test
+    type: fallback
     use:
       - ec
     url: "https://www.gstatic.com/generate_204"
     interval: 60
-    tolerance: 50
     lazy: false
+    empty-fallback: REJECT
   - name: HOME-HU
-    type: url-test
+    type: fallback
     use:
       - hu
     url: "https://www.gstatic.com/generate_204"
     interval: 60
-    tolerance: 50
     lazy: false
+    empty-fallback: REJECT
   - name: HOME-UA
-    type: url-test
+    type: fallback
     use:
       - ua
     url: "https://www.gstatic.com/generate_204"
     interval: 60
-    tolerance: 50
     lazy: false
+    empty-fallback: REJECT
   - name: HOME-RU
-    type: url-test
+    type: fallback
     use:
       - ru
     url: "https://www.gstatic.com/generate_204"
     interval: 60
-    tolerance: 50
     lazy: false
+    empty-fallback: REJECT
+  # Dedicated selector for refresh throughput probes only; user traffic
+  # never routes here. HOME-* groups are fallback: first alive in list
+  # order wins, so refresh quality ranking alone decides the user exit
+  # (url-test removed: it re-picked by generate_204 latency and could
+  # override the ranking with a low-latency low-bandwidth exit).
+  - name: PROBE
+    type: select
+    empty-fallback: REJECT
+    use:
+      - jp
+      - kr
+      - us
+      - ca
+      - vn
+      - th
+      - mx
+      - ar
+      - ae
+      - ec
+      - hu
+      - ua
+      - ru
 rules:
   - IP-CIDR6,::/0,REJECT
   - IN-NAME,in-jp,HOME-JP
